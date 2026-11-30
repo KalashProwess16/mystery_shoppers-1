@@ -8,7 +8,8 @@ on:
         type: choice
         default: load
         options:
-          - load             # SFTP -> stage -> validation -> bronze
+          - load             # FULL load: SFTP -> stage -> validation -> bronze (everything again)
+          - load-incremental # only files not processed yet
           - silver           # bronze -> silver (full on first run, then incremental)
           - silver-full      # rebuild silver from scratch
           - load-and-silver  # both
@@ -52,6 +53,7 @@ jobs:
         run: |
           case "$MODE" in
             load)            python loader.py load ;;
+            load-incremental) LOAD_MODE=incremental python loader.py load ;;
             silver)          python silver.py ;;
             silver-full)     python silver.py full ;;
             load-and-silver) python loader.py load && python silver.py ;;
@@ -59,3 +61,27 @@ jobs:
             seed-existing)   python loader.py seed-existing ;;
             *) echo "unknown mode $MODE"; exit 1 ;;
           esac
+
+  # Sends one email to everyone in the repository variable NOTIFY_EMAILS
+  # when the run above finishes, whether it succeeded or failed.
+  notify:
+    needs: sftp-to-snowflake
+    if: ${{ always() && vars.NOTIFY_EMAILS != '' }}
+    runs-on: ubuntu-latest
+    steps:
+      - name: Send email
+        uses: dawidd6/action-send-mail@v3
+        with:
+          server_address: ${{ secrets.SMTP_SERVER }}
+          server_port: ${{ secrets.SMTP_PORT }}
+          username: ${{ secrets.SMTP_USERNAME }}
+          password: ${{ secrets.SMTP_PASSWORD }}
+          from: ${{ secrets.MAIL_FROM }}
+          to: ${{ vars.NOTIFY_EMAILS }}
+          subject: "[${{ needs.sftp-to-snowflake.result == 'success' && 'SUCCESS' || 'FAILED' }}] SFTP to Snowflake - ${{ github.event.inputs.mode || 'load' }}"
+          body: |
+            Workflow: ${{ github.workflow }}
+            Mode:     ${{ github.event.inputs.mode || 'load' }}
+            Result:   ${{ needs.sftp-to-snowflake.result }}
+            Run by:   ${{ github.actor }}
+            Run log:  ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
