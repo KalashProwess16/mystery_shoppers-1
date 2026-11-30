@@ -9,7 +9,8 @@ Run by the Azure Function (function_app.py calls run_load) or from the command l
 
 Steps of a normal load
   1. SFTP   : list the mystery_shopping_*.csv files on the provider's server
-  2. STAGE  : download only files not yet in @sftp_stage and PUT them there
+  2. STAGE  : PUT the files into @sftp_stage (full load: every file again, overwriting;
+              incremental: only files not staged yet)
   3. BRONZE : for every file not yet processed (FILE_AUDIT), validator.process_file()
               loads it into <TABLE>_STG, checks it against validation_rules.json,
               writes good rows to the bronze table and bad rows to <TABLE>_REJECTS,
@@ -21,6 +22,7 @@ Files that FAILED or were REJECTED are retried on the next run.
 """
 
 import logging
+import os
 import sys
 import tempfile
 from pathlib import Path, PurePosixPath
@@ -61,30 +63,53 @@ def setup(conn) -> None:
 
 
 # ------------------------------------------------------- 1 + 2: SFTP -> stage --
+def is_full_load() -> bool:
+    """LOAD_MODE=full (the default) = lift and shift: reload everything on every run.
+    LOAD_MODE=incremental = only files not processed yet."""
+    return os.environ.get("LOAD_MODE", "full").strip().lower() != "incremental"
+
+
+def reset_bronze(cur) -> None:
+    """Full load: empty the bronze and rejects tables so every run starts from zero.
+    (FILE_AUDIT is kept as history; the table structure is kept too.)"""
+    for kind in KINDS:
+        table = f"MYSTERY_SHOPPING_{kind.upper()}"
+        for t in (table, f"{table}_REJECTS"):
+            cur.execute(f"TRUNCATE TABLE IF EXISTS {t}")
+        logging.info("Full load: emptied %s and its rejects table", table)
+
+
 def staged_files(cur) -> set:
     cur.execute(f"LIST {STAGE}")
     return {PurePosixPath(row[0]).name for row in cur.fetchall()}
 
 
-def land_files(sftp, cur) -> list:
+def land_files(sftp, cur, overwrite: bool = False) -> list:
     """Copy new CSVs from SFTP into the stage. Returns every CSV name found on SFTP."""
     names = sorted(n for n in sftp.listdir(SFTP_DIR) if n.lower().endswith(".csv"))
-    already = staged_files(cur)
+    already = set() if overwrite else staged_files(cur)  # overwrite = copy every file again
     new = [n for n in names if n not in already]
     logging.info("SFTP has %d CSV files; %d new to stage", len(names), len(new))
     with tempfile.TemporaryDirectory() as tmp:
         for name in new:
             local = Path(tmp) / name
             sftp.get(f"{SFTP_DIR}/{name}", str(local))
-            cur.execute(f"PUT 'file://{local.as_posix()}' {STAGE} AUTO_COMPRESS=FALSE")
+            cur.execute(
+                f"PUT 'file://{local.as_posix()}' {STAGE} AUTO_COMPRESS=FALSE"
+                + (" OVERWRITE=TRUE" if overwrite else "")
+            )
             logging.info("Staged %s", name)
             local.unlink()
     return names
 
 
 # ------------------------------------------------------------ 3: bronze load --
-def run_load() -> list:
-    """SFTP -> stage -> validate -> bronze. Returns one result dict per file processed."""
+def run_load(full=None) -> list:
+    """SFTP -> stage -> validate -> bronze. Returns one result dict per file processed.
+    full=None follows LOAD_MODE (default: full load)."""
+    if full is None:
+        full = is_full_load()
+    logging.info("Load mode: %s", "FULL (lift and shift)" if full else "INCREMENTAL")
     rules = load_rules(RULES_FILE)
     transport, sftp = get_sftp()
     conn = get_snowflake()
@@ -92,9 +117,11 @@ def run_load() -> list:
     try:
         setup(conn)
         cur = conn.cursor()
-        names = land_files(sftp, cur)
+        if full:
+            reset_bronze(cur)
+        names = land_files(sftp, cur, overwrite=full)
 
-        done = completed_files(cur)
+        done = set() if full else completed_files(cur)
         todo = [n for n in names if n not in done and table_for(n)]
         for n in names:
             if not table_for(n):
@@ -114,7 +141,9 @@ def run_load() -> list:
             logging.info("RESULT %(file)s -> %(table)s: %(status)s read=%(rows_read)s "
                          "loaded=%(rows_loaded)s rejected=%(rows_rejected)s", r)
         if failed:
-            raise RuntimeError(f"{len(failed)} file(s) failed: " + ", ".join(r["file"] for r in failed))
+            err = RuntimeError(f"{len(failed)} file(s) failed: " + ", ".join(r["file"] for r in failed))
+            err.results = results  # used by notifier.py for the email
+            raise err
     finally:
         sftp.close()
         transport.close()
