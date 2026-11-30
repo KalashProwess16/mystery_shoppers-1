@@ -15,12 +15,12 @@ What silver does to every table listed in silver_config.json
   - bronze audit columns are kept as BRONZE_SOURCE_FILE / BRONZE_LOADED_AT;
     SILVER_LOADED_AT records when the row was written to silver
 
-Load behaviour
-  - FULL load    : first run (silver table does not exist yet) or  `python silver.py full`
-                   The table is rebuilt from all of bronze.
-  - INCREMENTAL  : every later run. Only bronze rows loaded after the newest
-                   BRONZE_LOADED_AT already in silver are MERGEd in (new keys are
-                   inserted, existing keys are updated).
+Load behaviour (LOAD_MODE environment variable)
+  - LOAD_MODE=full (default, "lift and shift"): every run rebuilds every silver table
+                   from all of bronze (CREATE OR REPLACE).
+  - LOAD_MODE=incremental: first run is a full load; later runs MERGE only bronze rows
+                   loaded after the newest BRONZE_LOADED_AT already in silver.
+  - `python silver.py full` always forces a full rebuild.
 
 Run directly:
     python silver.py          # full on first run, incremental afterwards
@@ -264,7 +264,7 @@ def build_table(cur, table: str, cfg: dict, force_full: bool = False) -> None:
     columns = bronze_columns(cur, table)
     if not columns:
         logging.warning("Silver %s: bronze table not found, skipped", table)
-        return
+        return f"{table}: bronze table not found, skipped"
     cols = plan(table, cfg, columns)
     existing = silver_columns(cur, table)
     has_watermark = any(c.upper() == "_LOADED_AT" for c in columns)
@@ -285,20 +285,33 @@ def build_table(cur, table: str, cfg: dict, force_full: bool = False) -> None:
     silver_rows = count(cur, f"SELECT COUNT(*) FROM {silver_fq(table)}")
     logging.info("Silver %s: %s bronze rows, %s silver rows", table, bronze_rows, silver_rows)
     check_kpi(cur, table, cfg)
+    return f"{table}: {'FULL' if full else 'INCREMENTAL'} load, {bronze_rows} bronze rows, {silver_rows} silver rows"
 
 
-def run_silver(full_refresh: bool = False) -> None:
+def is_full_load() -> bool:
+    """LOAD_MODE=full (the default) = rebuild silver completely on every run."""
+    return os.environ.get("LOAD_MODE", "full").strip().lower() != "incremental"
+
+
+def run_silver(full_refresh=None) -> list:
+    """Build silver. Returns one summary line per table.
+    full_refresh=None follows LOAD_MODE (default: full rebuild)."""
+    if full_refresh is None:
+        full_refresh = is_full_load()
     config = load_config()
     conn = get_snowflake()
+    lines = []
     try:
         cur = conn.cursor()
         for table, cfg in config.items():
-            build_table(cur, table, cfg, force_full=full_refresh)
+            lines.append(build_table(cur, table, cfg, force_full=full_refresh))
     finally:
         conn.close()
+    return lines
 
 
 if __name__ == "__main__":
     logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(message)s")
-    run_silver(full_refresh=len(sys.argv) > 1 and sys.argv[1] == "full")
+    # `python silver.py full` forces a rebuild; otherwise LOAD_MODE decides (default: full)
+    run_silver(full_refresh=True if (len(sys.argv) > 1 and sys.argv[1] == "full") else None)
     logging.info("Silver finished")
